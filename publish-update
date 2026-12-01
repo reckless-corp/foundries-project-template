@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: publish-update [OPTIONS] <tag> <update-name> [-- FIOCLI_ARGS...]
+
+Combine the Yocto OSTree repository and the compose apps store into an
+offline update and upload it with "fiocli updates upload".
+
+Options:
+  --ostree-repo DIR  OSTree repository to publish
+                     (default: yocto/.build/work/build/tmp/deploy/images/<PLATFORM>/ostree_repo,
+                     which requires exactly one platform to have been built)
+  --apps DIR         composectl app store to publish (default: composeapps/.build)
+  -h, --help         Show this help
+
+Arguments after "--" are passed to fiocli, for example:
+  publish-update main v1 -- --hardware-id uno-q
+
+Environment:
+  TMPDIR  Where the staging directory is created (default: .build in this
+          script's directory). Keeping it on the same filesystem as the
+          build outputs lets content be hardlinked instead of copied.
+EOF
+}
+
+die() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+ostree_repo=
+apps_dir=$script_dir/composeapps/.build
+positional=()
+fiocli_args=()
+
+while (( $# > 0 )); do
+    case $1 in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --ostree-repo)
+            (( $# >= 2 )) || die "$1 requires an argument"
+            ostree_repo=$2
+            shift 2
+            ;;
+        --ostree-repo=*)
+            ostree_repo=${1#*=}
+            shift
+            ;;
+        --apps)
+            (( $# >= 2 )) || die "$1 requires an argument"
+            apps_dir=$2
+            shift 2
+            ;;
+        --apps=*)
+            apps_dir=${1#*=}
+            shift
+            ;;
+        --)
+            shift
+            fiocli_args=("$@")
+            break
+            ;;
+        -*)
+            usage >&2
+            die "Unknown option: $1"
+            ;;
+        *)
+            positional+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if (( ${#positional[@]} != 2 )); then
+    usage >&2
+    exit 2
+fi
+tag=${positional[0]}
+update_name=${positional[1]}
+[[ -n $tag ]] || die "tag must not be empty"
+[[ -n $update_name ]] || die "update-name must not be empty"
+
+command -v fiocli >/dev/null || die "fiocli not found on PATH"
+command -v ostree >/dev/null || die "ostree not found on PATH"
+
+if [[ -z $ostree_repo ]]; then
+    images_dir=$script_dir/yocto/.build/work/build/tmp/deploy/images
+    shopt -s nullglob
+    repos=("$images_dir"/*/ostree_repo)
+    shopt -u nullglob
+    case ${#repos[@]} in
+        0) die "No OSTree repository found in $images_dir/*/ostree_repo; use --ostree-repo" ;;
+        1) ostree_repo=${repos[0]} ;;
+        *) die "Multiple platforms found in $images_dir; use --ostree-repo to pick one" ;;
+    esac
+fi
+
+[[ -f $ostree_repo/config ]] || die "Not an OSTree repository: $ostree_repo"
+[[ -d $apps_dir/apps && -d $apps_dir/blobs ]] ||
+    die "Not a composectl app store (missing apps/ or blobs/): $apps_dir"
+
+ostree_repo=$(cd -- "$ostree_repo" && pwd -P)
+apps_dir=$(cd -- "$apps_dir" && pwd -P)
+
+# Default to the workspace rather than /tmp: /tmp is often tmpfs, and staying
+# on the build outputs' filesystem allows hardlinking instead of copying.
+tmp_base=${TMPDIR:-$script_dir/.build}
+mkdir -p -- "$tmp_base"
+workdir=$(mktemp -d -- "$tmp_base/publish-update.XXXXXX")
+trap 'rm -rf -- "$workdir"' EXIT
+
+printf 'Staging update in %s\n' "$workdir"
+
+# Stage the OSTree content. pull-local hardlinks objects when both repos are
+# on the same filesystem, and copies them otherwise.
+ostree --repo="$workdir/ostree_repo" init --mode=archive
+printf 'Pulling OSTree content from %s\n' "$ostree_repo"
+ostree --repo="$workdir/ostree_repo" pull-local "$ostree_repo"
+
+# Stage the compose apps store. Only apps/ and blobs/ form the store; skip
+# composectl's ingest/ scratch directory and the *.digest files from build.sh.
+# Hardlinks are safe because the upload only reads the content.
+mkdir -p -- "$workdir/apps"
+if [[ $(stat -c %d -- "$apps_dir") == "$(stat -c %d -- "$workdir")" ]]; then
+    printf 'Hardlinking apps from %s\n' "$apps_dir"
+    cp_args=(-al)
+else
+    printf 'Copying apps from %s\n' "$apps_dir"
+    cp_args=(-a)
+fi
+cp "${cp_args[@]}" -- "$apps_dir/apps" "$apps_dir/blobs" "$workdir/apps/"
+
+printf 'Uploading update %s for tag %s\n' "$update_name" "$tag"
+fiocli updates upload "${fiocli_args[@]}" -- "$tag" "$update_name" "$workdir"
