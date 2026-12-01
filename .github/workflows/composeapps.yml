@@ -11,6 +11,9 @@ permissions:
   contents: read
   packages: write
 
+env:
+  NFS_ROOT: ${{ vars.NFS_ROOT || '/var/code/reckless-corp/storage' }}
+
 jobs:
   discover:
     name: Discover apps
@@ -87,7 +90,7 @@ jobs:
       - name: Composectl setup
         run: |
           set -exuo pipefail
-          composectl=/var/code/reckless-corp/storage/composectl_v97
+          composectl=${NFS_ROOT%/}/composectl_v97
           if [ ! -x "$composectl" ]; then
             composectl=$(mktemp "${RUNNER_TEMP}/composectl.XXXXXX")
             curl -fLsS -o "$composectl" https://github.com/foundriesio/composeapp/releases/download/v97.0.1/composectl_97.0.1_linux_amd64
